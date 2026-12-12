@@ -18,6 +18,8 @@ package org.springframework.web.servlet.view.script;
 
 import java.io.IOException;
 import java.io.InputStreamReader;
+import java.io.UnsupportedEncodingException;
+import java.net.URLDecoder;
 import java.nio.charset.Charset;
 import java.util.Arrays;
 import java.util.HashMap;
@@ -37,15 +39,19 @@ import org.springframework.beans.factory.NoSuchBeanDefinitionException;
 import org.springframework.context.ApplicationContext;
 import org.springframework.context.ApplicationContextException;
 import org.springframework.core.NamedThreadLocal;
+import org.springframework.core.io.ClassPathResource;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.ResourceLoader;
+import org.springframework.core.io.UrlResource;
 import org.springframework.scripting.support.StandardScriptEvalException;
 import org.springframework.scripting.support.StandardScriptUtils;
 import org.springframework.util.Assert;
 import org.springframework.util.FileCopyUtils;
 import org.springframework.util.ObjectUtils;
 import org.springframework.util.StringUtils;
+import org.springframework.web.context.support.ServletContextResource;
 import org.springframework.web.servlet.view.AbstractUrlBasedView;
+import org.springframework.web.util.UriUtils;
 
 /**
  * An {@link AbstractUrlBasedView} subclass designed to run any template library
@@ -299,14 +305,231 @@ public class ScriptTemplateView extends AbstractUrlBasedView {
 		}
 	}
 
+	/**
+	 * Resolve the given template or script location against the configured
+	 * {@link #setResourceLoaderPath resource loader paths}.
+	 * <p>The location is normalized first (backslashes, duplicate and leading
+	 * slashes) and ignored if it is empty or contains a relative ".." path
+	 * segment, either as is or once or twice URL-encoded. A resolved class path
+	 * resource must not escape the class path, while any other resource must be
+	 * located under one of the resource loader path locations.
+	 * @param location the template or script location
+	 * @return the resource, or {@code null} if it does not exist or is rejected
+	 */
 	protected Resource getResource(String location) {
+		String normalizedLocation = (location != null ? normalizeInputPath(location) : null);
+		if (shouldIgnoreInputPath(normalizedLocation)) {
+			return null;
+		}
 		for (String path : this.resourceLoaderPaths) {
-			Resource resource = this.resourceLoader.getResource(path + location);
-			if (resource.exists()) {
-				return resource;
+			Resource resource = this.resourceLoader.getResource(path + normalizedLocation);
+			try {
+				if (resource.exists() && isAllowedResource(resource)) {
+					return resource;
+				}
+			}
+			catch (IOException ex) {
+				if (logger.isDebugEnabled()) {
+					String error = "Skip location [" + formatPath(normalizedLocation) + "] due to error";
+					if (logger.isTraceEnabled()) {
+						logger.trace(error, ex);
+					}
+					else {
+						logger.debug(error + ": " + ex.getMessage());
+					}
+				}
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Check whether the given resolved resource is a valid template or script
+	 * resource: a class path resource must not escape the class path, while any
+	 * other resource must be located under one of the resource loader path locations.
+	 */
+	private boolean isAllowedResource(Resource resource) throws IOException {
+		if (resource instanceof ClassPathResource) {
+			String resourcePath = ((ClassPathResource) resource).getPath();
+			return (!resourcePath.equals("..") && !resourcePath.startsWith("../") &&
+					!isInvalidEncodedResourcePath(resourcePath));
+		}
+		for (String path : this.resourceLoaderPaths) {
+			if (isResourceUnderLocation(resource, this.resourceLoader.getResource(path))) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	private boolean isResourceUnderLocation(Resource resource, Resource location) throws IOException {
+		if (resource.getClass() != location.getClass()) {
+			return false;
+		}
+
+		String resourcePath;
+		String locationPath;
+
+		if (resource instanceof UrlResource) {
+			resourcePath = resource.getURL().toExternalForm();
+			locationPath = location.getURL().toExternalForm();
+		}
+		else if (resource instanceof ServletContextResource) {
+			resourcePath = ((ServletContextResource) resource).getPath();
+			locationPath = ((ServletContextResource) location).getPath();
+		}
+		else {
+			resourcePath = resource.getURL().getPath();
+			locationPath = location.getURL().getPath();
+		}
+		resourcePath = StringUtils.cleanPath(resourcePath);
+		locationPath = StringUtils.cleanPath(locationPath);
+
+		if (locationPath.equals(resourcePath)) {
+			return true;
+		}
+		locationPath = (locationPath.endsWith("/") || locationPath.isEmpty() ? locationPath : locationPath + "/");
+		return (resourcePath.startsWith(locationPath) && !isInvalidEncodedResourcePath(resourcePath));
+	}
+
+	private boolean isInvalidEncodedResourcePath(String resourcePath) {
+		if (resourcePath.contains("%")) {
+			// Use URLDecoder (vs UriUtils) to preserve potentially decoded UTF-8 chars...
+			try {
+				String decodedPath = URLDecoder.decode(resourcePath, "UTF-8");
+				if (decodedPath.contains("../") || decodedPath.contains("..\\")) {
+					if (logger.isWarnEnabled()) {
+						logger.warn("Resolved resource path contains encoded \"../\" or \"..\\\": [" +
+								formatPath(resourcePath) + "]");
+					}
+					return true;
+				}
+			}
+			catch (IllegalArgumentException ex) {
+				// May not be possible to decode...
+			}
+			catch (UnsupportedEncodingException ex) {
+				// May not be possible to decode...
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Whether the given input path is invalid as determined by
+	 * {@link #isInvalidPath(String)}. The path is also decoded and the same
+	 * checks are performed again.
+	 */
+	private boolean shouldIgnoreInputPath(String path) {
+		return (!StringUtils.hasText(path) || isInvalidPath(path) || isInvalidEncodedPath(path));
+	}
+
+	/**
+	 * Check for an invalid template or script input path, rejecting paths that
+	 * contain a ".." path segment, i.e. that attempt to escape the resource
+	 * loader path locations.
+	 * <p><strong>Note:</strong> this method assumes that backslashes as well as
+	 * leading and duplicate slashes have been normalized.
+	 * @param path the path to validate
+	 * @return {@code true} if the path is invalid, {@code false} otherwise
+	 */
+	private boolean isInvalidPath(String path) {
+		if (path.contains("../") || path.equals("..") || path.endsWith("/..")) {
+			if (logger.isWarnEnabled()) {
+				logger.warn("Path contains \"../\": [" + formatPath(path) + "]");
+			}
+			return true;
+		}
+		return false;
+	}
+
+	/**
+	 * Check whether the given path contains an encoded ".." path segment,
+	 * decoding the path once, or twice if it still contains escape sequences.
+	 * @param path the path to validate
+	 * @return {@code true} if the path is invalid, {@code false} otherwise
+	 */
+	private boolean isInvalidEncodedPath(String path) {
+		String decodedPath = decode(path);
+		if (decodedPath.contains("%")) {
+			decodedPath = decode(decodedPath);
+		}
+		if (!StringUtils.hasText(decodedPath)) {
+			return true;
+		}
+		if (isInvalidPath(decodedPath)) {
+			return true;
+		}
+		decodedPath = normalizeInputPath(decodedPath);
+		return isInvalidPath(decodedPath);
+	}
+
+	private static String decode(String path) {
+		try {
+			return UriUtils.decode(path, "UTF-8");
+		}
+		catch (Exception ex) {
+			return "";
+		}
+	}
+
+	/**
+	 * Normalize the given input path replacing the following:
+	 * <ul>
+	 * <li>Backslash with forward slash.
+	 * <li>Duplicate occurrences of slash with a single slash.
+	 * <li>Any combination of leading slash and control characters (00-1F and 7F)
+	 * with a single "/" or "". For example {@code "  / // foo/bar"}
+	 * becomes {@code "/foo/bar"}.
+	 * </ul>
+	 */
+	private static String normalizeInputPath(String path) {
+		path = StringUtils.replace(path, "\\", "/");
+		path = cleanDuplicateSlashes(path);
+		return cleanLeadingSlash(path);
+	}
+
+	private static String cleanDuplicateSlashes(String path) {
+		StringBuilder sb = null;
+		char prev = 0;
+		for (int i = 0; i < path.length(); i++) {
+			char curr = path.charAt(i);
+			try {
+				if (curr == '/' && prev == '/') {
+					if (sb == null) {
+						sb = new StringBuilder(path.substring(0, i));
+					}
+					continue;
+				}
+				if (sb != null) {
+					sb.append(path.charAt(i));
+				}
+			}
+			finally {
+				prev = curr;
+			}
+		}
+		return (sb != null ? sb.toString() : path);
+	}
+
+	private static String cleanLeadingSlash(String path) {
+		boolean slash = false;
+		for (int i = 0; i < path.length(); i++) {
+			if (path.charAt(i) == '/') {
+				slash = true;
+			}
+			else if (path.charAt(i) > ' ' && path.charAt(i) != 127) {
+				if (i == 0 || (i == 1 && slash)) {
+					return path;
+				}
+				return (slash ? "/" + path.substring(i) : path.substring(i));
+			}
+		}
+		return (slash ? "/" : "");
+	}
+
+	private static String formatPath(String path) {
+		return StringUtils.replace(StringUtils.replace(path, "\n", "<LF>"), "\r", "<CR>");
 	}
 
 	protected ScriptTemplateConfig autodetectViewConfig() throws BeansException {
