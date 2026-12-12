@@ -345,6 +345,42 @@ public class ResourceHttpRequestHandlerTests {
 		testInvalidPath(location, "url:" + secretPath);
 	}
 
+	@Test
+	public void invalidPathWithProtectedDirectoryInDifferentCase() throws Exception {
+
+		Resource location = new ClassPathResource("test/", getClass());
+		this.handler.setLocations(Arrays.asList(location));
+
+		testInvalidPath(location, "web-inf/secret.txt");
+
+		assertTrue(this.handler.isInvalidPath("web-inf/web.xml"));
+		assertTrue(this.handler.isInvalidPath("WeB-InF/web.xml"));
+		assertTrue(this.handler.isInvalidPath("meta-inf/MANIFEST.MF"));
+		assertTrue(this.handler.isInvalidPath("MeTa-InF/MANIFEST.MF"));
+	}
+
+	@Test
+	public void getVersionedResourceIgnoresProtectedPathAfterVersionRemoved() throws Exception {
+		Resource location = new ClassPathResource("test/", getClass());
+		ContentVersionStrategy versionStrategy = new ContentVersionStrategy();
+		VersionResourceResolver versionResolver = new VersionResourceResolver();
+		versionResolver.setStrategyMap(Collections.<String, VersionStrategy>singletonMap("/**", versionStrategy));
+		this.handler.setLocations(Collections.singletonList(location));
+		this.handler.setResourceResolvers(Arrays.asList(versionResolver, new PathResourceResolver()));
+		this.handler.afterPropertiesSet();
+
+		// removing every occurrence of the version would yield "web-inf/secret.txt"
+		String version = versionStrategy.getResourceVersion(location.createRelative("web-inf/secret.txt"));
+		String requestPath = "web-" + version + "-inf/secret-" + version + ".txt";
+		assertFalse(this.handler.isInvalidPath(requestPath));
+
+		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, requestPath);
+		this.response = new MockHttpServletResponse();
+		this.handler.handleRequest(this.request, this.response);
+		assertEquals(HttpStatus.NOT_FOUND.value(), this.response.getStatus());
+		assertEquals("", this.response.getContentAsString());
+	}
+
 	private void testInvalidPath(Resource location, String requestPath) throws Exception {
 		this.request.setAttribute(HandlerMapping.PATH_WITHIN_HANDLER_MAPPING_ATTRIBUTE, requestPath);
 		this.response = new MockHttpServletResponse();
